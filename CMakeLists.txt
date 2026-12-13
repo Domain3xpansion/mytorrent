@@ -70,7 +70,8 @@ add_library(mytorrent_lib STATIC
   src/peer/peer_connection.cpp
   src/peer/bitfield.cpp
   src/peer/peer_state.cpp
-  src/engine/availability.cpp)
+  src/engine/availability.cpp
+  src/engine/piece_picker.cpp)
 target_include_directories(mytorrent_lib PUBLIC src)
 target_link_libraries(mytorrent_lib PUBLIC mytorrent_options mytorrent_asio OpenSSL::Crypto CURL::libcurl)
 
@@ -121,7 +122,8 @@ add_executable(mytorrent_tests
   tests/test_peer_connection.cpp
   tests/test_bitfield.cpp
   tests/test_peer_state.cpp
-  tests/test_availability.cpp)
+  tests/test_availability.cpp
+  tests/test_piece_picker.cpp)
 target_compile_definitions(mytorrent_tests PRIVATE
   MYTORRENT_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
 target_link_libraries(mytorrent_tests PRIVATE mytorrent_lib Catch2::Catch2WithMain Threads::Threads)
