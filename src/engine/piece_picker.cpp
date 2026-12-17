@@ -6,6 +6,8 @@
 namespace mt {
 namespace {
 
+constexpr std::uint32_t block_size_bytes = 16384;
+
 // What the picker knows about one piece it could take blocks from.
 struct Candidate {
     std::size_t piece = 0;
@@ -33,6 +35,12 @@ Candidate examine(const PickerView& view, std::size_t piece) {
     return c;
 }
 
+BlockRequest make_request(const PickerView& view, std::size_t piece, std::size_t block) {
+    return BlockRequest{static_cast<std::uint32_t>(piece),
+                        static_cast<std::uint32_t>(block * block_size_bytes),
+                        view.block_length(piece, block)};
+}
+
 // Appends the requestable blocks of `piece`, in ascending order, until `depth` is reached.
 void take_blocks(const PickerView& view, std::size_t piece, std::size_t depth,
                  std::vector<BlockRequest>& out) {
@@ -41,9 +49,7 @@ void take_blocks(const PickerView& view, std::size_t piece, std::size_t depth,
         if (view.block_received(piece, b) || view.block_requested(piece, b)) {
             continue;
         }
-        out.push_back(BlockRequest{static_cast<std::uint32_t>(piece),
-                                   static_cast<std::uint32_t>(b * 16384),
-                                   view.block_length(piece, b)});
+        out.push_back(make_request(view, piece, b));
     }
 }
 
@@ -55,9 +61,36 @@ std::size_t pick_one(const std::vector<std::size_t>& items, std::mt19937_64& rng
 
 }  // namespace
 
-std::vector<BlockRequest> PiecePicker::pick(const PickerView& view,
-                                            const std::vector<bool>& peer_has,
-                                            std::size_t depth, std::mt19937_64& rng) const {
+bool PiecePicker::in_endgame(const PickerView& view) const {
+    if (settings_.endgame_blocks == 0) {
+        return false;
+    }
+
+    std::size_t missing = 0;
+    for (std::size_t piece = 0; piece < view.piece_count(); ++piece) {
+        if (view.have_piece(piece)) {
+            continue;
+        }
+        const std::size_t blocks = view.block_count(piece);
+        for (std::size_t b = 0; b < blocks; ++b) {
+            if (view.block_received(piece, b)) {
+                continue;
+            }
+            if (!view.block_requested(piece, b)) {
+                return false;  // something is still left to ask for the first time
+            }
+            ++missing;
+            if (missing > settings_.endgame_blocks) {
+                return false;  // too many to duplicate cheaply
+            }
+        }
+    }
+    return missing > 0;
+}
+
+std::vector<BlockRequest> PiecePicker::pick(const PickerView& view, PeerHandle peer,
+                                            const std::vector<bool>& peer_has, std::size_t depth,
+                                            std::mt19937_64& rng) const {
     if (peer_has.size() != view.piece_count()) {
         throw std::invalid_argument("the peer's piece set has the wrong size");
     }
@@ -108,6 +141,59 @@ std::vector<BlockRequest> PiecePicker::pick(const PickerView& view,
         }
         take_blocks(view, chosen, depth, out);
         fresh.erase(std::find(fresh.begin(), fresh.end(), chosen));
+    }
+
+    // 3. Nothing new to ask for: in endgame, help with the blocks that are in flight.
+    if (out.empty() && in_endgame(view)) {
+        return pick_endgame(view, peer, peer_has, depth);
+    }
+    return out;
+}
+
+std::vector<BlockRequest> PiecePicker::pick_endgame(const PickerView& view, PeerHandle peer,
+                                                    const std::vector<bool>& peer_has,
+                                                    std::size_t depth) const {
+    struct Option {
+        std::size_t copies = 0;
+        std::size_t piece = 0;
+        std::size_t block = 0;
+    };
+
+    std::vector<Option> options;
+    for (std::size_t piece = 0; piece < view.piece_count(); ++piece) {
+        if (!peer_has[piece] || view.have_piece(piece)) {
+            continue;
+        }
+        const std::size_t blocks = view.block_count(piece);
+        for (std::size_t b = 0; b < blocks; ++b) {
+            if (view.block_received(piece, b)) {
+                continue;
+            }
+            const std::size_t copies = view.block_copies(piece, b);
+            if (copies >= settings_.endgame_copies || view.block_asked_of(piece, b, peer)) {
+                continue;
+            }
+            options.push_back(Option{copies, piece, b});
+        }
+    }
+
+    // The fewest copies first: spread the help before piling it on one block.
+    std::sort(options.begin(), options.end(), [](const Option& a, const Option& b) {
+        if (a.copies != b.copies) {
+            return a.copies < b.copies;
+        }
+        if (a.piece != b.piece) {
+            return a.piece < b.piece;
+        }
+        return a.block < b.block;
+    });
+
+    std::vector<BlockRequest> out;
+    for (const Option& option : options) {
+        if (out.size() >= depth) {
+            break;
+        }
+        out.push_back(make_request(view, option.piece, option.block));
     }
     return out;
 }
