@@ -349,3 +349,34 @@ TEST_CASE("the storage must match the torrent", "[piece_manager]") {
 
     REQUIRE_THROWS_AS(PieceManager(a, Storage(b, dir.path())), std::invalid_argument);
 }
+
+
+TEST_CASE("block_received follows the blocks that arrived", "[piece_manager]") {
+    Fixture f("pm_block_received", support::pattern(110000), 32768, multi_files());
+
+    REQUIRE_FALSE(f.pm.block_received(0, 0));
+
+    f.deliver_block(0, 0);
+    REQUIRE(f.pm.block_received(0, 0));
+    REQUIRE_FALSE(f.pm.block_received(0, 1));
+    REQUIRE_FALSE(f.pm.block_received(1, 0));
+
+    // The piece completes and verifies: all of its blocks count as received.
+    f.deliver_block(0, 1);
+    REQUIRE(f.pm.has_piece(0));
+    REQUIRE(f.pm.block_received(0, 0));
+    REQUIRE(f.pm.block_received(0, 1));
+
+    // A piece that fails its hash starts over: no block of it counts any more.
+    f.deliver_block(1, 0);
+    REQUIRE(f.pm.block_received(1, 0));
+    Bytes bad = support::slice(f.stream, 32768 + 16384, 16384);
+    bad[0] = static_cast<std::uint8_t>(bad[0] ^ 0xFF);
+    REQUIRE(f.pm.on_block(1, 16384, bad) == BlockResult::piece_failed);
+    REQUIRE_FALSE(f.pm.block_received(1, 0));
+    REQUIRE_FALSE(f.pm.block_received(1, 1));
+
+    REQUIRE_THROWS_AS(f.pm.block_received(4, 0), std::out_of_range);  // no such piece
+    REQUIRE_THROWS_AS(f.pm.block_received(0, 2), std::out_of_range);  // piece 0 has 2 blocks
+    REQUIRE_THROWS_AS(f.pm.block_received(3, 1), std::out_of_range);  // piece 3 has 1 block
+}

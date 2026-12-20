@@ -125,7 +125,8 @@ add_executable(mytorrent_tests
   tests/test_peer_state.cpp
   tests/test_availability.cpp
   tests/test_piece_picker.cpp
-  tests/test_request_tracker.cpp)
+  tests/test_request_tracker.cpp
+  tests/test_download_view.cpp)
 target_compile_definitions(mytorrent_tests PRIVATE
   MYTORRENT_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
 target_link_libraries(mytorrent_tests PRIVATE mytorrent_lib Catch2::Catch2WithMain Threads::Threads)

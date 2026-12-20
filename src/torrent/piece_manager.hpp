@@ -44,6 +44,10 @@ public:
     [[nodiscard]] std::size_t block_count(std::size_t piece) const;
     [[nodiscard]] std::int64_t block_length(std::size_t piece, std::size_t block) const;
 
+    // True if this block has arrived: its piece is verified, or the block is part of a piece
+    // still being assembled. Throws std::out_of_range for a bad piece or block index.
+    [[nodiscard]] bool block_received(std::size_t piece, std::size_t block) const;
+
     // Our "have" set in wire format: piece 0 is the HIGH bit of the first byte,
     // and spare bits at the end are zero.
     [[nodiscard]] std::vector<std::uint8_t> bitfield() const;

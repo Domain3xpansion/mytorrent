@@ -55,6 +55,17 @@ std::int64_t PieceManager::block_length(std::size_t piece, std::size_t block) co
     return std::min(block_size, size - start);
 }
 
+bool PieceManager::block_received(std::size_t piece, std::size_t block) const {
+    if (block >= block_count(piece)) {  // block_count() throws for a bad piece
+        throw std::out_of_range("block index out of range");
+    }
+    if (have_[piece]) {
+        return true;
+    }
+    const auto it = in_progress_.find(piece);
+    return it != in_progress_.end() && it->second.received[block];
+}
+
 std::vector<std::uint8_t> PieceManager::bitfield() const {
     std::vector<std::uint8_t> bytes((have_.size() + 7) / 8, 0);
     for (std::size_t i = 0; i < have_.size(); ++i) {

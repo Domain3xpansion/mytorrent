@@ -162,6 +162,36 @@ bool RequestTracker::is_requested(BlockKey key) const {
     return by_block_.find(key) != by_block_.end();
 }
 
+std::size_t RequestTracker::copy_count(BlockKey key) const {
+    const auto it = by_block_.find(key);
+    return it == by_block_.end() ? 0 : it->second.size();
+}
+
+bool RequestTracker::asked(TrackedPeer peer, BlockKey key) const {
+    const auto it = by_peer_.find(peer);
+    return it != by_peer_.end() && it->second.count(key) != 0;
+}
+
+bool RequestTracker::forget(TrackedPeer peer, BlockKey key) {
+    const auto block_it = by_block_.find(key);
+    if (block_it == by_block_.end()) {
+        return false;
+    }
+    std::vector<Copy>& holders = block_it->second;
+    const auto mine = std::find_if(holders.begin(), holders.end(),
+                                   [peer](const Copy& c) { return c.peer == peer; });
+    if (mine == holders.end()) {
+        return false;
+    }
+    holders.erase(mine);
+    --total_;
+    if (holders.empty()) {
+        by_block_.erase(block_it);  // never keep an empty container
+    }
+    erase_from_peer(peer, key);
+    return true;
+}
+
 std::size_t RequestTracker::in_flight(TrackedPeer peer) const {
     const auto it = by_peer_.find(peer);
     return it == by_peer_.end() ? 0 : it->second.size();

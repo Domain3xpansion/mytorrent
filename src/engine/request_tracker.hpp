@@ -79,6 +79,17 @@ public:
     // True if at least one peer has this block in flight: the picker's "block_requested".
     [[nodiscard]] bool is_requested(BlockKey key) const;
 
+    // How many peers have been asked for this block and have not answered.
+    [[nodiscard]] std::size_t copy_count(BlockKey key) const;
+
+    // True if this peer has been asked for this block and has not answered yet.
+    [[nodiscard]] bool asked(TrackedPeer peer, BlockKey key) const;
+
+    // Takes back a request that add() recorded but that was never sent (for instance the
+    // connection refused it). Unlike release_peer() and expire() it leaves no grace entry,
+    // because nothing went on the wire. Returns false if the peer had no such request.
+    bool forget(TrackedPeer peer, BlockKey key);
+
     // How many requests this peer has in flight: the pipeline depth in use.
     [[nodiscard]] std::size_t in_flight(TrackedPeer peer) const;
 

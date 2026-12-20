@@ -371,3 +371,65 @@ TEST_CASE("many peers, many blocks: the two views never drift apart", "[engine][
     }
     REQUIRE(sum == t.total_in_flight());
 }
+
+
+TEST_CASE("copy_count and asked describe who was asked", "[engine][tracker]") {
+    TrackerSettings settings;
+    settings.max_copies = 3;
+    RequestTracker t(settings);
+
+    REQUIRE(t.copy_count(key(1, 0)) == 0);
+    REQUIRE_FALSE(t.asked(A, key(1, 0)));
+
+    t.add(A, key(1, 0), 0);
+    t.add(B, key(1, 0), 0);
+    REQUIRE(t.copy_count(key(1, 0)) == 2);
+    REQUIRE(t.asked(A, key(1, 0)));
+    REQUIRE(t.asked(B, key(1, 0)));
+    REQUIRE_FALSE(t.asked(C, key(1, 0)));
+    REQUIRE_FALSE(t.asked(A, key(1, 1)));
+
+    t.received(A, key(1, 0), 10);
+    REQUIRE(t.copy_count(key(1, 0)) == 0);
+    REQUIRE_FALSE(t.asked(B, key(1, 0)));
+}
+
+TEST_CASE("forget takes back a request that was never sent", "[engine][tracker]") {
+    RequestTracker t;
+    t.add(A, key(2, 0), 0);
+    t.add(A, key(2, 1), 0);
+
+    REQUIRE(t.forget(A, key(2, 0)));
+    REQUIRE_FALSE(t.is_requested(key(2, 0)));
+    REQUIRE(t.in_flight(A) == 1);
+    REQUIRE(t.total_in_flight() == 1);
+    REQUIRE(t.consistent());
+
+    // Nothing went on the wire, so no block can be "late": it is simply unsolicited.
+    REQUIRE(t.received(A, key(2, 0), 5).outcome == ReceiveOutcome::unsolicited);
+
+    // The block is free for anybody.
+    REQUIRE(t.add(B, key(2, 0), 6));
+
+    // Forgetting what was asked of somebody else, or of nobody, does nothing.
+    REQUIRE_FALSE(t.forget(A, key(2, 0)));
+    REQUIRE_FALSE(t.forget(C, key(9, 9)));
+    REQUIRE(t.consistent());
+}
+
+TEST_CASE("forget leaves the copies other peers hold", "[engine][tracker]") {
+    TrackerSettings settings;
+    settings.max_copies = 2;
+    RequestTracker t(settings);
+    t.add(A, key(3, 0), 0);
+    t.add(B, key(3, 0), 0);
+
+    REQUIRE(t.forget(A, key(3, 0)));
+
+    REQUIRE(t.copy_count(key(3, 0)) == 1);
+    REQUIRE(t.is_requested(key(3, 0)));
+    REQUIRE(t.asked(B, key(3, 0)));
+    REQUIRE_FALSE(t.asked(A, key(3, 0)));
+    REQUIRE(t.total_in_flight() == 1);
+    REQUIRE(t.consistent());
+}
