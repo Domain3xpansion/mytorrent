@@ -667,6 +667,7 @@ TEST_CASE("keep-alives and ignorable requests are not passed to the owner", "[pe
 TEST_CASE("a protocol violation closes the connection", "[peer][connection][read]") {
     std::string expected;
     Bytes bad;
+    std::vector<Bytes> delivered;  // what the owner may have been told before the violation
 
     SECTION("a have for a piece that does not exist") {
         bad = from_hex("00 00 00 05 04 00 00 00 09");
@@ -679,6 +680,7 @@ TEST_CASE("a protocol violation closes the connection", "[peer][connection][read
     SECTION("a bitfield that is not the first message") {
         bad = from_hex("00 00 00 01 01   00 00 00 02 05 90");
         expected = "first message";
+        delivered = {from_hex("00 00 00 01 01")};  // the unchoke before it was legitimate
     }
     SECTION("a have with the wrong payload size") {
         bad = from_hex("00 00 00 03 04 00 00");
@@ -697,6 +699,7 @@ TEST_CASE("a protocol violation closes the connection", "[peer][connection][read
         3s,
         [&](asio::io_context&, Events& events, const std::shared_ptr<mt::PeerConnection>& connection) {
             REQUIRE(events.closes == 1);
+            REQUIRE(events.messages == delivered);  // the offending message never reaches the owner
             REQUIRE(contains(events.close_reason, "protocol violation"));
             REQUIRE(contains(events.close_reason, expected));
             REQUIRE(connection->stage() == mt::PeerStage::closed);
