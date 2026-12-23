@@ -13,6 +13,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "fake_peer.hpp"
@@ -818,6 +819,51 @@ TEST_CASE("state() exists only after the handshake", "[peer][connection][read]")
     REQUIRE_THROWS_AS(connection->state(), std::logic_error);
 }
 
+TEST_CASE("the owner sees the state already updated by the message it is told about",
+          "[peer][connection][read]") {
+    const Bytes unchoke = from_hex("00 00 00 01 01");
+    const Bytes have = from_hex("00 00 00 05 04 00 00 00 02");
+    const Bytes interested = from_hex("00 00 00 01 02");
+
+    Bytes stream = unchoke;
+    stream.insert(stream.end(), have.begin(), have.end());
+    stream.insert(stream.end(), interested.begin(), interested.end());
+
+    FakePeer peer([&stream](PeerSocket& link) {
+        link.receive_exactly(mt::handshake_size, 3s);
+        Bytes packet = bytes_of(handshake_of(their_id()));
+        packet.insert(packet.end(), stream.begin(), stream.end());
+        link.send(packet);
+        link.wait_for_close(3s);
+    });
+
+    asio::io_context io;
+    Events events;
+    std::shared_ptr<mt::PeerConnection> connection;
+    std::vector<std::string> seen;  // what state() said AT THE MOMENT of each callback
+
+    mt::PeerCallbacks callbacks = callbacks_for(events);
+    callbacks.on_message = [&](const mt::Message& message) {
+        const mt::PeerState& state = connection->state();
+        if (std::holds_alternative<mt::Unchoke>(message)) {
+            seen.push_back(state.peer_choking() ? "unchoke: still choking" : "unchoke: ok");
+        } else if (std::holds_alternative<mt::Have>(message)) {
+            seen.push_back(state.peer_has(2) ? "have: ok" : "have: piece 2 missing");
+        } else if (std::holds_alternative<mt::Interested>(message)) {
+            seen.push_back(state.peer_interested() ? "interested: ok" : "interested: not set");
+        }
+    };
+    connection = mt::PeerConnection::create(io, make_config(), std::move(callbacks));
+
+    connection->connect(loopback(peer.port()));
+    run_io(io, 400ms);
+
+    REQUIRE(seen == std::vector<std::string>{"unchoke: ok", "have: ok", "interested: ok"});
+
+    connection->close("the test is finished");
+    peer.finish();
+}
+
 
 // ---------------------------------------------------------------------------
 // Sending (Part C2)
@@ -940,6 +986,7 @@ TEST_CASE("a burst of messages arrives complete and in order", "[peer][connectio
 
     REQUIRE(refused == 0);
     REQUIRE(outcome.after.size() == 300 * 9);
+    INFO(support::first_difference(outcome.after, expected));
     REQUIRE(support::same(outcome.after, expected));
 }
 
@@ -956,7 +1003,9 @@ TEST_CASE("a large bitfield is delivered intact", "[peer][connection][send]") {
 
     REQUIRE(queued);
     REQUIRE(outcome.after.size() == 4 + 1 + 25000);
-    REQUIRE(support::same(outcome.after, mt::encode_message(mt::BitfieldMessage{bits})));
+    const Bytes expected = mt::encode_message(mt::BitfieldMessage{bits});
+    INFO(support::first_difference(outcome.after, expected));
+    REQUIRE(support::same(outcome.after, expected));
 }
 
 TEST_CASE("a bitfield may only be the first message we send", "[peer][connection][send]") {

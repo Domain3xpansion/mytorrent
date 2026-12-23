@@ -5,6 +5,7 @@
 #include <optional>
 #include <utility>
 
+#include "peer/bitfield.hpp"
 #include "torrent/piece_manager.hpp"
 #include "util/bytes.hpp"
 
@@ -28,9 +29,9 @@ ParseResult error_result(std::string_view reason) {
 }  // namespace
 
 std::size_t max_message_length_for(std::size_t piece_count) noexcept {
-    // 1 (id) + ceil(piece_count / 8), written so that it cannot overflow.
-    const std::size_t bitfield_length = 1 + piece_count / 8 + (piece_count % 8 != 0 ? 1 : 0);
-    return std::max(max_piece_message_length, bitfield_length) + message_length_slack;
+    // The bitfield message is its id byte plus bitfield_length(piece_count) bytes.
+    const std::size_t bitfield_message = 1 + bitfield_length(piece_count);  // id + the bits
+    return std::max(max_piece_message_length, bitfield_message) + message_length_slack;
 }
 
 MessageParser::MessageParser(std::size_t max_message_length)

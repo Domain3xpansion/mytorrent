@@ -109,6 +109,11 @@ void PeerConnection::on_connected(const asio::error_code& ec) {
 
 void PeerConnection::begin_handshake() {
     stage_ = PeerStage::handshaking;
+
+    // Our messages are small (a request is 17 bytes). Without this, the kernel may hold
+    // one back to merge it with the next, which adds delay to every request pipeline.
+    asio::error_code ignored;
+    socket_.set_option(asio::ip::tcp::no_delay(true), ignored);  // failure is harmless
     arm_timer(config_.timeouts.handshake, "the peer did not complete the handshake in time");
 
     if (we_initiated_) {

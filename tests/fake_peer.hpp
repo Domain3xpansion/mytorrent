@@ -201,7 +201,12 @@ private:
                 continue;
             }
             PeerSocket link{mt::FileDescriptor(client)};
-            script_(link);
+            try {
+                script_(link);
+            } catch (...) {
+                // A script is test code: if it throws, the test's own assertions will fail
+                // on what it did not do, instead of the whole program aborting.
+            }
             return;  // one connection per fake peer
         }
     }

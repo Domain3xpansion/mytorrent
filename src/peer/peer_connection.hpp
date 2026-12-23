@@ -20,7 +20,7 @@
 #include "peer/message_parser.hpp"
 #include "peer/messages.hpp"
 #include "peer/peer_state.hpp"
-#include "tracker/announce.hpp"
+#include "util/peer_id.hpp"
 #include "util/sha1.hpp"
 
 namespace mt {

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "engine/availability.hpp"
 #include "engine/piece_picker.hpp"
@@ -9,6 +10,13 @@
 #include "torrent/piece_manager.hpp"
 
 namespace mt {
+
+// The picker is written in its own terms. These checks keep it in step with the
+// objects behind it, so a change on one side cannot go unnoticed.
+static_assert(std::is_same_v<PeerHandle, TrackedPeer>,
+              "the picker and the request tracker must name peers with the same type");
+static_assert(PieceManager::block_size == 16384,
+              "the picker computes block offsets with 16384");
 
 // The picker's window onto the real download: what we have comes from PieceManager, what
 // is in flight from RequestTracker, what the swarm has from Availability. It owns nothing

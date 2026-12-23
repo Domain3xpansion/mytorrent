@@ -6,7 +6,7 @@
 #include <span>
 #include <string_view>
 
-#include "tracker/announce.hpp"  // for PeerId
+#include "util/peer_id.hpp"
 #include "util/sha1.hpp"
 
 namespace mt {

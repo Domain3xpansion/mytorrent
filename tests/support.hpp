@@ -56,6 +56,19 @@ inline bool same(const Bytes& a, const Bytes& b) {
     return a == b;
 }
 
+// For INFO(): says where two byte strings first differ, since a failed same() only says "false".
+inline std::string first_difference(const Bytes& a, const Bytes& b) {
+    if (a.size() != b.size()) {
+        return "sizes differ: " + std::to_string(a.size()) + " and " + std::to_string(b.size());
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+            return "first difference at byte " + std::to_string(i);
+        }
+    }
+    return "identical";
+}
+
 inline Bytes disk_bytes(const std::filesystem::path& path) {
     const std::string contents = mt::read_file(path);
     return Bytes(contents.begin(), contents.end());

@@ -58,7 +58,7 @@ StateUpdate PeerState::on_message(const Message& message) {
                     ++peer_count_;
                 }  // a repeat changes nothing
             } else if constexpr (std::is_same_v<T, BitfieldMessage>) {
-                if (messages_received_ != 0) {
+                if (!bitfield_allowed_) {
                     update = violation("a bitfield must be the first message");
                 } else if (const auto parsed = parse_bitfield(m.bits, piece_count_)) {
                     peer_has_ = *parsed;
@@ -89,9 +89,15 @@ StateUpdate PeerState::on_message(const Message& message) {
             // PortMessage and UnknownMessage: nothing to record, and never an error.
         },
         message);
-
     if (update.ok) {
         ++messages_received_;
+        // Port and unknown messages (for instance the extension protocol) carry no piece
+        // information, and some peers send them before their bitfield. Everything else
+        // closes the window. The bitfield itself closes it too: only one is allowed.
+        if (!std::holds_alternative<PortMessage>(message) &&
+            !std::holds_alternative<UnknownMessage>(message)) {
+            bitfield_allowed_ = false;
+        }
     }
     return update;
 }

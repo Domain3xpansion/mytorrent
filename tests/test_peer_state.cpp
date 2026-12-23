@@ -336,3 +336,34 @@ TEST_CASE("peer_has rejects an index that does not exist", "[peer][state]") {
     REQUIRE_THROWS_AS(state.peer_has(4), std::out_of_range);
     REQUIRE_THROWS_AS(state.peer_has(1000), std::out_of_range);
 }
+
+
+TEST_CASE("port and unknown messages do not close the bitfield window", "[peer][state]") {
+    const Bytes bits = from_hex("90");
+
+    SECTION("port, then an extension message, then the bitfield: allowed") {
+        PeerState state(4);
+        REQUIRE(send(state, mt::PortMessage{6881}).ok);
+        REQUIRE(send(state, mt::UnknownMessage{20, 5}).ok);
+        REQUIRE(state.messages_received() == 2);  // still counted as received
+
+        REQUIRE(bitfield(state, bits).ok);
+        REQUIRE(state.peer_piece_count() == 2);
+    }
+    SECTION("a flag message does close it, even after a port message") {
+        PeerState state(4);
+        REQUIRE(send(state, mt::PortMessage{6881}).ok);
+        REQUIRE(send(state, mt::Unchoke{}).ok);
+
+        REQUIRE_FALSE(bitfield(state, bits).ok);
+    }
+    SECTION("only one bitfield, even with port messages around it") {
+        PeerState state(4);
+        REQUIRE(send(state, mt::PortMessage{6881}).ok);
+        REQUIRE(bitfield(state, bits).ok);
+        REQUIRE(send(state, mt::PortMessage{6881}).ok);
+
+        REQUIRE_FALSE(bitfield(state, bits).ok);
+        REQUIRE(state.peer_piece_count() == 2);  // the first bitfield stands
+    }
+}

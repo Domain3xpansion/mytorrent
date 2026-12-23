@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 
 #include "util/bytes.hpp"
 

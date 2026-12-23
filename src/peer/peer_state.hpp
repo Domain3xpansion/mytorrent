@@ -55,7 +55,8 @@ public:
         return piece_count_ != 0 && peer_count_ == piece_count_;
     }
 
-    // How many messages have arrived. Keep-alives do not count.
+    // How many messages have arrived. Keep-alives do not count. (This is a statistic. Whether
+    // a bitfield is still allowed is a separate rule: port and unknown messages do not close it.)
     [[nodiscard]] std::size_t messages_received() const noexcept { return messages_received_; }
 
     // The peer's piece set, as a vector of flags (for the piece picker).
@@ -67,6 +68,7 @@ private:
     std::size_t peer_count_ = 0;
     std::size_t messages_received_ = 0;
 
+    bool bitfield_allowed_ = true;  // false after the first message that is not port/unknown
     bool am_choking_ = true;
     bool am_interested_ = false;
     bool peer_choking_ = true;
