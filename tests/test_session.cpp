@@ -91,6 +91,9 @@ public:
         return true;
     }
     bool send_cancel(std::uint32_t piece, std::uint32_t begin, std::uint32_t length) override {
+        if (on_cancel) {
+            on_cancel(piece, begin);  // runs at the START of the send
+        }
         if (closed) {
             return false;
         }
@@ -119,6 +122,7 @@ public:
     bool throw_on_interested = false;
     bool closed = false;
     std::function<void(std::uint32_t, std::uint32_t)> on_request;  // runs at the START of a send
+    std::function<void(std::uint32_t, std::uint32_t)> on_cancel;
 
 private:
     void record(std::string text) {
@@ -209,6 +213,39 @@ std::vector<std::uint32_t> counts_of(const mt::Availability& a) {
 
 using Strings = std::vector<std::string>;
 using Counts = std::vector<std::uint32_t>;
+
+// Records the session's reports, and whether the link was already closed when a ban came.
+class FakeObserver final : public mt::SessionObserver {
+public:
+    struct Ban {
+        mt::PeerHandle peer = 0;
+        std::int64_t until = 0;
+        bool link_already_closed = false;
+    };
+
+    void ban_peer(mt::PeerHandle peer, std::int64_t until_ms) override {
+        bans.push_back(Ban{peer, until_ms, watch != nullptr && watch->closed});
+    }
+    void download_complete() override { ++completed; }
+
+    std::vector<Ban> bans;
+    int completed = 0;
+    const FakeLink* watch = nullptr;
+};
+
+// The CORRECT bytes of one block of the torrent, as a message. The bytes live in w.stream.
+mt::Message block_message(const World& w, std::uint32_t piece, std::uint32_t begin,
+                          std::uint32_t length) {
+    const std::size_t position = static_cast<std::size_t>(w.meta.piece_length) * piece + begin;
+    return mt::Message{mt::PieceMessage{
+        piece, begin, std::span<const std::uint8_t>(w.stream.data() + position, length)}};
+}
+
+std::size_t count_starting(const std::vector<std::string>& calls, std::string_view prefix) {
+    return static_cast<std::size_t>(std::count_if(
+        calls.begin(), calls.end(),
+        [prefix](const std::string& call) { return call.rfind(prefix, 0) == 0; }));
+}
 
 }  // namespace
 
@@ -573,4 +610,299 @@ TEST_CASE("settings that cannot work are a programming error", "[engine][session
     REQUIRE_THROWS_AS(World("session_bad6", 32768, 32768,
                             make([](auto& s) { s.max_pipeline = 1'000'000; })),
                       std::invalid_argument);
+}
+
+
+
+// ---------------------------------------------------------------------------
+// 9.3b: blocks, verification, cancels, ticks, snubs and completion
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a verified piece is announced to the peers that lack it", "[engine][session]") {
+    World w("session_have_broadcast", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    FakeLink b(6);
+    const Bytes all = from_hex("FC");
+    const Bytes none = from_hex("00");
+
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const mt::PeerHandle hb = w.session.on_handshake(b, 0);
+    deliver(w, hb, b, mt::Message{mt::BitfieldMessage{none}});
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    REQUIRE(a.requests.size() == 4);
+    const std::uint32_t piece = a.requests[0].piece;
+    REQUIRE(a.requests[1].piece == piece);
+
+    deliver(w, ha, a, block_message(w, piece, 0, 16384), 100);
+    REQUIRE_FALSE(w.session.pieces().has_piece(piece));
+    REQUIRE(b.calls.empty());
+
+    deliver(w, ha, a, block_message(w, piece, 16384, 16384), 200);
+    REQUIRE(w.session.pieces().has_piece(piece));
+    REQUIRE(b.calls == Strings{"have " + std::to_string(piece)});
+    REQUIRE(count_starting(a.calls, "have") == 0);  // A has it already
+    REQUIRE(w.session.consistent());
+}
+
+TEST_CASE("a duplicate is cancelled only after the block is stored, and completion drops seeds",
+          "[engine][session]") {
+    mt::SessionSettings settings = plain_settings();
+    settings.picker = mt::PickerSettings{0, 20, 3};  // endgame on
+    World w("session_cancel_order", 32768, 32768, settings);
+    FakeLink p(1);
+    FakeLink q(1);
+    FakeObserver observer;
+    w.session.set_observer(&observer);
+    const Bytes has_it = from_hex("80");
+
+    const mt::PeerHandle hp = w.session.on_handshake(p, 0);
+    deliver(w, hp, p, mt::Message{mt::BitfieldMessage{has_it}});
+    deliver(w, hp, p, mt::Message{mt::Unchoke{}});
+    const mt::PeerHandle hq = w.session.on_handshake(q, 0);
+    deliver(w, hq, q, mt::Message{mt::BitfieldMessage{has_it}});
+    deliver(w, hq, q, mt::Message{mt::Unchoke{}});
+    REQUIRE(p.requests.size() == 2);
+    REQUIRE(q.requests.size() == 2);  // endgame: the same two blocks
+
+    bool stored_when_cancelled = false;
+    q.on_cancel = [&](std::uint32_t piece, std::uint32_t begin) {
+        stored_when_cancelled =
+            w.session.pieces().block_received(piece, static_cast<std::size_t>(begin / 16384));
+    };
+
+    deliver(w, hp, p, block_message(w, 0, 0, 16384), 100);
+    REQUIRE(stored_when_cancelled);
+    REQUIRE(q.calls.back() == "cancel 0 0 16384");
+
+    deliver(w, hp, p, block_message(w, 0, 16384, 16384), 200);
+    REQUIRE(w.session.pieces().complete());
+    REQUIRE(observer.completed == 1);
+    REQUIRE(p.closed);  // two seeds have nothing to exchange
+    REQUIRE(q.closed);
+    REQUIRE(w.session.peer_count() == 0);
+    REQUIRE(observer.bans.size() == 2);
+    REQUIRE(observer.bans[0].until == 200 + 600'000);
+}
+
+TEST_CASE("a block just after a choke is kept; one nobody asked for is not", "[engine][session]") {
+    World w("session_late", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    REQUIRE(a.requests.size() == 4);
+    const FakeLink::SentRequest first = a.requests[0];
+
+    deliver(w, ha, a, mt::Message{mt::Choke{}}, 100);
+    REQUIRE(w.session.tracker().in_flight(ha) == 0);
+
+    deliver(w, ha, a, block_message(w, first.piece, first.begin, first.length), 150);
+    REQUIRE(w.session.pieces().block_received(first.piece, first.begin / 16384));
+    REQUIRE(w.session.unsolicited(ha) == 0);
+
+    std::uint32_t other = 0;
+    for (std::uint32_t p = 0; p < 6; ++p) {
+        const bool asked = std::any_of(a.requests.begin(), a.requests.end(),
+                                       [p](const auto& r) { return r.piece == p; });
+        if (!asked) {
+            other = p;
+            break;
+        }
+    }
+    deliver(w, ha, a, block_message(w, other, 0, 16384), 200);
+
+    REQUIRE(w.session.unsolicited(ha) == 1);
+    REQUIRE_FALSE(w.session.pieces().block_received(other, 0));
+    REQUIRE(w.session.consistent());
+}
+
+TEST_CASE("a peer that keeps sending blocks we did not ask for is banned, then closed",
+          "[engine][session]") {
+    mt::SessionSettings settings = plain_settings();
+    settings.unsolicited_limit = 3;
+    World w("session_unsolicited", six_piece_length, six_total, settings);
+    FakeLink a(6);
+    FakeObserver observer;
+    observer.watch = &a;
+    w.session.set_observer(&observer);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});  // choked: nothing is requested
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE_FALSE(a.closed);
+        deliver(w, ha, a, block_message(w, 0, 0, 16384), 1000 + i);
+    }
+
+    REQUIRE(a.closed);
+    REQUIRE(w.session.peer_count() == 0);
+    REQUIRE(observer.bans.size() == 1);
+    REQUIRE(observer.bans[0].until == 1002 + 3'600'000);
+    REQUIRE_FALSE(observer.bans[0].link_already_closed);  // announced BEFORE the close
+    REQUIRE(a.calls.back() == "close: it keeps sending blocks we did not ask for");
+}
+
+TEST_CASE("a misaligned or wrong-sized block is ignored and leaves the request open",
+          "[engine][session]") {
+    World w("session_malformed", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    const FakeLink::SentRequest r = a.requests[0];
+    const Bytes junk(100, 0x42);
+
+    deliver(w, ha, a, mt::Message{mt::PieceMessage{r.piece, r.begin + 100, junk}});
+    REQUIRE(w.session.unsolicited(ha) == 1);
+    deliver(w, ha, a, mt::Message{mt::PieceMessage{r.piece, r.begin, junk}});  // 100, not 16384
+    REQUIRE(w.session.unsolicited(ha) == 2);
+
+    REQUIRE(w.session.tracker().asked(
+        ha, mt::BlockKey{r.piece, static_cast<std::uint32_t>(r.begin / 16384)}));
+    REQUIRE(w.session.tracker().in_flight(ha) == 4);
+    REQUIRE_FALSE(w.session.failed());
+}
+
+TEST_CASE("the sole sender of a failed piece is banned and dropped at once", "[engine][session]") {
+    World w("session_failed_sole", 32768, 32768, plain_settings());  // one piece, two blocks
+    FakeLink a(1);
+    FakeObserver observer;
+    observer.watch = &a;
+    w.session.set_observer(&observer);
+    const Bytes has_it = from_hex("80");
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{has_it}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    REQUIRE(a.requests.size() == 2);
+
+    const Bytes junk(16384, 0x55);
+    deliver(w, ha, a, block_message(w, 0, 0, 16384), 100);
+    deliver(w, ha, a, mt::Message{mt::PieceMessage{0, 16384, junk}}, 200);
+
+    REQUIRE_FALSE(w.session.pieces().has_piece(0));
+    REQUIRE_FALSE(w.session.pieces().block_received(0, 0));  // the piece starts over
+    REQUIRE(a.closed);
+    REQUIRE(observer.bans.size() == 1);
+    REQUIRE(observer.bans[0].until == 200 + 3'600'000);
+    REQUIRE_FALSE(observer.bans[0].link_already_closed);
+}
+
+TEST_CASE("two senders of a failed piece share the blame and stay connected", "[engine][session]") {
+    World w("session_failed_shared", 32768, 32768, plain_settings());
+    FakeLink a(1);
+    FakeLink b(1);
+    a.max_requests = 1;  // A is asked for block 0 only; B then gets block 1
+    const Bytes has_it = from_hex("80");
+
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{has_it}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    const mt::PeerHandle hb = w.session.on_handshake(b, 0);
+    deliver(w, hb, b, mt::Message{mt::BitfieldMessage{has_it}});
+    deliver(w, hb, b, mt::Message{mt::Unchoke{}});
+    REQUIRE(a.requests.size() == 1);
+    REQUIRE(b.requests.size() == 1);
+
+    const Bytes junk(16384, 0x55);
+    deliver(w, ha, a, block_message(w, 0, 0, 16384), 100);
+    deliver(w, hb, b, mt::Message{mt::PieceMessage{0, 16384, junk}}, 200);
+
+    REQUIRE_FALSE(w.session.pieces().has_piece(0));
+    REQUIRE(w.session.peer_count() == 2);
+    REQUIRE(w.session.blame(ha) == 0.5);
+    REQUIRE(w.session.blame(hb) == 0.5);
+    REQUIRE_FALSE(a.closed);
+    REQUIRE_FALSE(b.closed);
+}
+
+TEST_CASE("the download rate is a sum over a window of whole seconds", "[engine][session]") {
+    World w("session_rate", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    const std::vector<FakeLink::SentRequest> first_four = a.requests;
+    REQUIRE(first_four.size() == 4);
+    REQUIRE(w.session.download_rate(ha, 0) == 0);
+
+    for (const auto& r : first_four) {
+        deliver(w, ha, a, block_message(w, r.piece, r.begin, r.length), 1000);
+    }
+
+    REQUIRE(w.session.download_rate(ha, 1500) == 4 * 16384 / 5);  // 13107
+    REQUIRE(w.session.download_rate(ha, 5999) == 4 * 16384 / 5);  // second 5: still inside
+    REQUIRE(w.session.download_rate(ha, 6000) == 0);              // second 6: the sample left
+    REQUIRE(w.session.download_rate(99, 1500) == 0);              // unknown peer
+    REQUIRE(w.session.consistent());
+}
+
+TEST_CASE("a tick cancels and re-asks requests that were never answered", "[engine][session]") {
+    World w("session_tick_expire", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+    REQUIRE(a.requests.size() == 4);
+
+    w.session.tick(29999);
+    REQUIRE(count_starting(a.calls, "cancel") == 0);
+
+    w.session.tick(30000);
+    REQUIRE(count_starting(a.calls, "cancel") == 4);
+    REQUIRE(a.requests.size() == 8);  // the same blocks are free again: the pipeline is refilled
+    REQUIRE(w.session.tracker().in_flight(ha) == 4);
+    REQUIRE_FALSE(a.closed);
+    REQUIRE(w.session.consistent());
+}
+
+TEST_CASE("a peer that never delivers is dropped as a snub", "[engine][session]") {
+    World w("session_snub", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    FakeObserver observer;
+    observer.watch = &a;
+    w.session.set_observer(&observer);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});
+    deliver(w, ha, a, mt::Message{mt::Unchoke{}});
+
+    w.session.tick(30000);  // requests expire and are asked again: the waiting goes on
+    REQUIRE_FALSE(a.closed);
+    w.session.tick(59999);
+    REQUIRE_FALSE(a.closed);
+
+    w.session.tick(60000);
+
+    REQUIRE(a.closed);
+    REQUIRE(w.session.peer_count() == 0);
+    REQUIRE(observer.bans.size() == 1);
+    REQUIRE(observer.bans[0].until == 60000 + 600'000);
+    REQUIRE_FALSE(observer.bans[0].link_already_closed);
+    REQUIRE(a.calls.back() == "close: it stopped delivering");
+    REQUIRE(w.session.tracker().total_in_flight() == 0);
+}
+
+TEST_CASE("a quiet connection gets a keep-alive after a minute without writes", "[engine][session]") {
+    World w("session_keepalive", six_piece_length, six_total, plain_settings());
+    FakeLink a(6);
+    const mt::PeerHandle ha = w.session.on_handshake(a, 0);
+    const Bytes all = from_hex("FC");
+    deliver(w, ha, a, mt::Message{mt::BitfieldMessage{all}});  // we say "interested" at 0
+
+    w.session.tick(59999);
+    REQUIRE(count_starting(a.calls, "keep-alive") == 0);
+
+    w.session.tick(60000);
+    REQUIRE(count_starting(a.calls, "keep-alive") == 1);
+
+    w.session.tick(60001);  // that keep-alive was a write
+    REQUIRE(count_starting(a.calls, "keep-alive") == 1);
+    w.session.tick(120000);
+    REQUIRE(count_starting(a.calls, "keep-alive") == 2);
+    REQUIRE_FALSE(a.closed);
 }
